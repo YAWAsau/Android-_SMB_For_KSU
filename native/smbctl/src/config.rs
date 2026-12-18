@@ -44,7 +44,18 @@ pub fn parse(s: &str) -> Result<Config> {
 }
 pub fn load(p: &Path) -> Result<Config> {
     match fs::read_to_string(p) {
-        Ok(s) => parse(&s),
+        Ok(s) => {
+            // Older WebUI releases offered a dialect absent from Samba 4.25.1.
+            // Recover persisted settings only; new updates still reject it.
+            let recovered = s.lines().map(|line| {
+                match line.trim_end_matches('\r') {
+                    "MIN_PROTOCOL=SMB3_10" => "MIN_PROTOCOL=SMB3_11",
+                    "MAX_PROTOCOL=SMB3_10" => "MAX_PROTOCOL=SMB3_11",
+                    _ => line,
+                }
+            }).collect::<Vec<_>>().join("\n");
+            parse(&recovered)
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => parse(""),
         Err(e) => Err(e.into()),
     }
@@ -105,7 +116,7 @@ pub fn validate(c: &Config) -> Result<()> {
         return Err("share path must be absolute, without .. or Samba substitutions (%)".into());
     }
     let protocols = [
-        "NT1", "SMB2", "SMB2_02", "SMB2_10", "SMB3", "SMB3_00", "SMB3_02", "SMB3_10", "SMB3_11",
+        "NT1", "SMB2", "SMB2_02", "SMB2_10", "SMB3", "SMB3_00", "SMB3_02", "SMB3_11",
     ];
     for k in ["MIN_PROTOCOL", "MAX_PROTOCOL"] {
         if !protocols.contains(&c[k].as_str()) {
@@ -114,17 +125,13 @@ pub fn validate(c: &Config) -> Result<()> {
     }
     let rank = |s: &str| match s {
         "NT1" => 0,
-        "SMB2" | "SMB2_02" => 1,
-        "SMB2_10" => 2,
+        "SMB2_02" => 1,
+        "SMB2" | "SMB2_10" => 2,
         "SMB3_00" => 3,
         "SMB3_02" => 4,
-        "SMB3_10" => 5,
         _ => 6,
     };
-    if !["SMB2", "SMB3"].contains(&c["MIN_PROTOCOL"].as_str())
-        && !["SMB2", "SMB3"].contains(&c["MAX_PROTOCOL"].as_str())
-        && rank(&c["MIN_PROTOCOL"]) > rank(&c["MAX_PROTOCOL"])
-    {
+    if rank(&c["MIN_PROTOCOL"]) > rank(&c["MAX_PROTOCOL"]) {
         return Err("minimum protocol exceeds maximum".into());
     }
     Ok(())
@@ -205,6 +212,39 @@ mod tests {
         assert!(parse("UNKNOWN_SETTING=0").is_err());
         std::fs::remove_file(p).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn unsupported_dialects_are_rejected() {
+        for value in ["SMB3_10", "SMB2_22", "SMB2_24", "SMB4", "3.1.1"] {
+            for key in ["MIN_PROTOCOL", "MAX_PROTOCOL"] {
+                assert!(parse(&format!("{key}={value}\n")).is_err());
+            }
+        }
+        assert!(parse("MIN_PROTOCOL=SMB3_11\nMAX_PROTOCOL=SMB3_11\n").is_ok());
+        let path = std::env::temp_dir().join(format!("smb-protocol-{}", std::process::id()));
+        std::fs::write(&path, "MIN_PROTOCOL=SMB3_10\nMAX_PROTOCOL=SMB3_11\n").unwrap();
+        let config = load(&path).unwrap();
+        assert_eq!(config["MIN_PROTOCOL"], "SMB3_11");
+        assert_eq!(config["MAX_PROTOCOL"], "SMB3_11");
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn protocol_aliases_obey_samba_order() {
+        for (min, max) in [
+            ("SMB3", "NT1"),
+            ("SMB3", "SMB2"),
+            ("SMB2", "SMB2_02"),
+            ("SMB3_11", "SMB2"),
+        ] {
+            assert!(parse(&format!("MIN_PROTOCOL={min}\nMAX_PROTOCOL={max}\n")).is_err());
+        }
+        for (min, max) in [
+            ("SMB2_02", "SMB2"),
+            ("SMB2", "SMB2_10"),
+            ("SMB3_11", "SMB3"),
+        ] {
+            assert!(parse(&format!("MIN_PROTOCOL={min}\nMAX_PROTOCOL={max}\n")).is_ok());
+        }
     }
     #[test]
     fn literal_paths() {

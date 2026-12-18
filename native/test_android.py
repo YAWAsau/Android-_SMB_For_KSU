@@ -31,9 +31,11 @@ try:
     previous=call('get_config').stdout
     assert call('set_config','PORT=0',ok=False).returncode
     assert call('get_config').stdout==previous
-    literal=base+"/share 空格 ' $(touch SHOULD_NOT_EXIST)"
+    injection_marker=f'{base}/injection-marker-{time.time_ns()}'
+    literal=base+f"/share 空格 ' $(touch {injection_marker})"
     call('set_config','SHARE_PATH='+literal)
     assert json.loads(call('get_config').stdout)['SHARE_PATH']==literal
+    assert shell('if test -e '+shlex.quote(injection_marker)+'; then echo PRESENT; else echo ABSENT; fi').stdout.strip()=='ABSENT'
     call('set_config',f'SHARE_PATH={base}/share')
     results['config_literal_and_failed_update']=True
     with concurrent.futures.ThreadPoolExecutor() as pool:
@@ -47,6 +49,10 @@ try:
     results['guest_upload_download']=True
     shell(f'nohup env {ctl} watch > {base}/watch.log 2>&1 </dev/null &')
     settle(lambda:shell(f'cat {base}/data/runtime/watch.pid',ok=False).returncode==0)
+    # Initial topology reconciliation may restart the server. Wait until the
+    # watcher has armed its event loop before selecting the crash-test process.
+    watch_pid=int(shell(f'cat {base}/data/runtime/watch.pid').stdout.strip())
+    settle(lambda:'poll' in shell(f'cat /proc/{watch_pid}/wchan',ok=False).stdout)
     before=status()['pid'];call('watch');assert status()['pid']==before
     results['watch_singleton']=True
     master=min(map(int,status()['pid'].split()))
@@ -64,7 +70,7 @@ try:
     # Wait for the event's synchronous notification to finish before measuring idle.
     settle(lambda:'poll' in shell(f'cat /proc/{pid}/wchan').stdout)
     a=ticks();time.sleep(5);b=ticks();results['idle_cpu_ticks_5s']=[a,b];assert a==b
-    call('set_password_hex','rust-test-pass'.encode().hex())
+    shell("printf '%s' '"+'rust-test-pass'.encode().hex()+"' | env "+ctl+' set_password_hex --stdin')
     call('save_restart','AUTH_MODE=user','SMB_USERNAME=rusttest')
     shell(f'/data/backup_tools/smbclient //127.0.0.1/RustChanged -p 1445 -U rusttest%rust-test-pass -c ls')
     denied=shell(f'/data/backup_tools/smbclient //127.0.0.1/RustChanged -p 1445 -U rusttest%wrong -c ls',ok=False)

@@ -125,6 +125,15 @@ pub fn key(n: &[(String, String)]) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+pub fn generation(n: &[(String, String)]) -> String {
+    n.iter()
+        .map(|(i, a)| {
+            let name = CString::new(i.as_str()).unwrap();
+            format!("{i}#{} {a}", unsafe { libc::if_nametoindex(name.as_ptr()) })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 pub fn interfaces(c: &crate::config::Config, n: &[(String, String)]) -> Vec<String> {
     let mut out = vec!["127.0.0.1/8".into()];
     for (name, cidr) in n {
@@ -380,9 +389,96 @@ pub fn netlink() -> Result<OwnedFd> {
     }
     Ok(f)
 }
+// Preserve loss events through the coalescing window, even if the final IP
+// snapshot is identical. The caller rechecks listener health before recovering.
+fn network_loss(bytes: &[u8], indices: &[u32]) -> bool {
+    let mut offset = 0;
+    while offset + 16 <= bytes.len() {
+        let h = &bytes[offset..];
+        let len = u32::from_ne_bytes(h[0..4].try_into().unwrap()) as usize;
+        if len < 16 || len > h.len() {
+            return true;
+        }
+        let kind = u16::from_ne_bytes(h[4..6].try_into().unwrap());
+        if kind == 4 || kind == 2 {
+            return true;
+        } // OVERRUN / ERROR: resynchronise.
+        if (kind == 16 || kind == 17) && len >= 32 {
+            let index = u32::from_ne_bytes(h[20..24].try_into().unwrap());
+            let flags = u32::from_ne_bytes(h[24..28].try_into().unwrap());
+            if indices.contains(&index) && (kind == 17 || flags & libc::IFF_UP as u32 == 0) {
+                return true;
+            }
+        }
+        if kind == 21 && len >= 24 && h[16] == libc::AF_INET as u8 {
+            let index = u32::from_ne_bytes(h[20..24].try_into().unwrap());
+            if indices.contains(&index) {
+                return true;
+            }
+        }
+        offset += (len + 3) & !3;
+    }
+    offset != bytes.len()
+}
+pub fn drain_network(f: &OwnedFd, network: &[(String, String)]) -> Result<bool> {
+    let indices: Vec<_> = network
+        .iter()
+        .filter_map(|(name, _)| {
+            CString::new(name.as_str())
+                .ok()
+                .map(|n| unsafe { libc::if_nametoindex(n.as_ptr()) })
+        })
+        .filter(|i| *i != 0)
+        .collect();
+    let mut bytes = [0u8; 65536];
+    let mut lost = false;
+    for _ in 0..32 {
+        let n = unsafe {
+            libc::recv(
+                f.as_raw_fd(),
+                bytes.as_mut_ptr().cast(),
+                bytes.len(),
+                libc::MSG_TRUNC,
+            )
+        };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                break;
+            }
+            if e.raw_os_error() == Some(libc::ENOBUFS) {
+                lost = true;
+                continue;
+            }
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e.into());
+        }
+        if n == 0 {
+            return Err("route event socket closed".into());
+        }
+        lost |= n as usize > bytes.len()
+            || network_loss(&bytes[..(n as usize).min(bytes.len())], &indices);
+    }
+    Ok(lost)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn coalesced_link_loss() {
+        let mut m = vec![0u8; 32];
+        m[0..4].copy_from_slice(&32u32.to_ne_bytes());
+        m[4..6].copy_from_slice(&16u16.to_ne_bytes());
+        m[20..24].copy_from_slice(&7u32.to_ne_bytes());
+        assert!(network_loss(&m, &[7]));
+        assert!(!network_loss(&m, &[8]));
+        m[24..28].copy_from_slice(&(libc::IFF_UP as u32).to_ne_bytes());
+        assert!(!network_loss(&m, &[7]));
+        m[4..6].copy_from_slice(&17u16.to_ne_bytes());
+        assert!(network_loss(&m, &[7]));
+    }
     #[test]
     fn rejects_virtual() {
         assert!(!trusted("rmnet0"));

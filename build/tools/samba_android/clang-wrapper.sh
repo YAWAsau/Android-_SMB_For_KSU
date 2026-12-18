@@ -8,7 +8,10 @@ case " $all_args " in
     # Use a private static CRT with the configured target/NDK identification.
     # -B changes CRT lookup without replacing any NDK runtime code.
     : "${SAMBA_STATIC_CRT:?Run build.ps1 to prepare the static CRT}"
-    extra+=("-B$(cygpath -m "$SAMBA_STATIC_CRT")/")
+    test -s "$SAMBA_STATIC_CRT/arc4random.o"
+    test -s "$SAMBA_STATIC_CRT/libc.a"
+    test -s "$SAMBA_STATIC_CRT/crtbegin_static.o"
+    extra+=("-B$(cygpath -m "$SAMBA_STATIC_CRT")/" "-L$(cygpath -m "$SAMBA_STATIC_CRT")" "$(cygpath -m "$SAMBA_STATIC_CRT")/arc4random.o")
     filtered=()
     for arg in "$@"; do
       case "$arg" in
@@ -22,7 +25,7 @@ case " $all_args " in
 esac
 link_deps=()
 case "$all_args" in
-  *-lgnutls*|*libgnutls.a*) link_deps=("-L$SAMBA_PREFIX/lib" -lhogweed -lnettle -lgmp) ;;
+  *-lgnutls*|*libgnutls.a*) link_deps=("-L$SAMBA_PREFIX/lib" -ltasn1 -lhogweed -lnettle -lgmp) ;;
 esac
 if [ "${#all_args}" -gt 20000 ]; then
   response=$(mktemp "${TMPDIR:-/tmp}/samba-clang-XXXXXX.rsp")

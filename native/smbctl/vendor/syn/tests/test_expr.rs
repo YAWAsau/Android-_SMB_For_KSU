@@ -2,6 +2,7 @@
 #![recursion_limit = "1024"]
 #![feature(rustc_private)]
 #![allow(
+    clippy::assert_is_empty,
     clippy::elidable_lifetime_names,
     clippy::match_like_matches_macro,
     clippy::needless_lifetimes,
@@ -587,6 +588,9 @@ fn test_ambiguous_label() {
         quote! {
             break 'outer 'inner: loop { break 'inner 42; };
         },
+        quote! {
+            break 'outer ::lib::foo();
+        },
     ] {
         syn::parse2::<Stmt>(stmt).unwrap();
     }
@@ -893,6 +897,8 @@ fn test_fixup() {
         quote! { (return)..=return },
         quote! { 1 + (return)..=1 + return },
         quote! { .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. },
+        ("0 | ..".repeat(64) + "0 = 0").parse().unwrap(),
+        ("&.. ".repeat(64) + "c = i").parse().unwrap(),
     ] {
         let original: Expr = syn::parse2(tokens).unwrap();
 

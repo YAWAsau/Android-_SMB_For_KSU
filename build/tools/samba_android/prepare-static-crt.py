@@ -44,3 +44,9 @@ with tempfile.TemporaryDirectory(dir=output) as temp:
     if not destination.exists() or destination.read_bytes() != result.read_bytes():
         result.replace(destination)
 print('Static CRT identification: Android target 28, NDK r30 (16248370); runtime unchanged.')
+
+from prepare_compat_libc import prepare
+import json
+compat = prepare(Path(native(ndk)), Path(native(output)))
+(output / "runtime-compat.json").write_text(json.dumps(compat, indent=2) + "\n")
+print("Private libc: stateless getrandom arc4random compatibility enabled.")

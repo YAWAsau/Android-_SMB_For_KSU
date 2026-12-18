@@ -30,7 +30,14 @@ pub fn nt_hash(hex: &str) -> Result<String> {
         return Err("NUL in password is unsupported".into());
     }
     let utf16: Vec<u8> = password.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    Ok(format!("{:X}", Md4::digest(&utf16)))
+    let digest = Md4::digest(&utf16);
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut hash = String::with_capacity(32);
+    for &byte in digest.iter() {
+        hash.push(HEX[(byte >> 4) as usize] as char);
+        hash.push(HEX[(byte & 15) as usize] as char);
+    }
+    Ok(hash)
 }
 #[cfg(test)]
 mod tests {

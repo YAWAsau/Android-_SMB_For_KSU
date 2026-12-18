@@ -37,7 +37,7 @@ if [ ! -f "$SAMBA_PREFIX/lib/libgmp.a" ]; then
 fi
 
 if [ ! -f "$SAMBA_PREFIX/lib/libnettle.a" ] || [ ! -f "$SAMBA_PREFIX/lib/libhogweed.a" ]; then
-  cd "$SRC/nettle-3.10.2"
+  cd "$SRC/nettle-4.0"
   if [ ! -f Makefile ]; then
     ./configure --host=aarch64-linux-android --prefix="$SAMBA_PREFIX" \
       --enable-static --disable-shared --disable-documentation \
@@ -51,8 +51,19 @@ if [ ! -f "$SAMBA_PREFIX/lib/libnettle.a" ] || [ ! -f "$SAMBA_PREFIX/lib/libhogw
   make install EXEEXT_FOR_BUILD=.exe CC_FOR_BUILD="$HOST_CC"
 fi
 
+if [ ! -f "$SAMBA_PREFIX/lib/libtasn1.a" ]; then
+  cd "$SRC"
+  arch="$SAMBA_REPO/upstream-source/libtasn1-4.21.0.tar.gz"
+  echo "1d8a444a223cc5464240777346e125de51d8e6abf0b8bac742ac84609167dc87  $arch" | sha256sum -c -
+  test -d libtasn1-4.21.0 || tar xzf "$arch"
+  cd libtasn1-4.21.0
+  test -f Makefile || ./configure --host=aarch64-linux-android --prefix="$SAMBA_PREFIX" --disable-doc --disable-shared --enable-static --with-pic
+  make -j"$JOBS" -C lib
+  make -C lib install
+fi
+
 if [ ! -f "$SAMBA_PREFIX/lib/libgnutls.a" ]; then
-  cd "$SRC/gnutls-3.8.13"
+  cd "$SRC/gnutls-3.8.14"
   if [ ! -f .samba-configured ]; then
     CXX=false ./configure --host=aarch64-linux-android --prefix="$SAMBA_PREFIX" \
       --enable-static --disable-shared --disable-cxx --disable-doc \
@@ -60,7 +71,7 @@ if [ ! -f "$SAMBA_PREFIX/lib/libgnutls.a" ]; then
       --disable-tools --disable-tests --disable-libdane \
       --disable-openssl-compatibility --without-p11-kit --without-tpm \
       --without-zlib --without-brotli --without-zstd \
-      --with-included-libtasn1 --with-included-unistring
+      --with-included-unistring
     touch .samba-configured
   fi
   if [ -f libtool ]; then

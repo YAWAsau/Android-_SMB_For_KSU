@@ -1,8 +1,10 @@
+mod ipc;
 mod config;
 mod logs;
 mod os;
 mod password;
 mod storage;
+mod topology;
 mod watch;
 use config::Config;
 use std::{
@@ -372,6 +374,7 @@ impl App {
         if self.ready(c)? {
             return Ok(());
         }
+        ipc::prepare(Path::new("/dev/smbdwebui-ipc"))?;
         self.halt()?;
         self.conf(c)?;
         let events = os::inotify(&[&self.rt.join("run"), &self.rt.join("log")])?;
@@ -384,6 +387,7 @@ impl App {
             .append(true)
             .open(self.rt.join("log/smbd.stderr.log"))?;
         let result = Command::new(self.bin("smbd"))
+            .env("SMBDWEBUI_IPC_READY","1")
             .arg(format!("--log-basename={}", self.rt.join("log").display()))
             .args(["-D", "-s"])
             .arg(self.rt.join("smb.conf"))
@@ -559,13 +563,35 @@ impl App {
                     println!("===== {n} =====");
                     let s = fs::read_to_string(self.rt.join("log").join(n)).unwrap_or_default();
                     let lines: Vec<_> = s.lines().collect();
-                    for l in lines.iter().skip(lines.len().saturating_sub(250)) {
+                    for l in ipc::display(&lines[lines.len().saturating_sub(250)..]) {
                         println!("{l}")
                     }
                 }
             }
             "watch" => return watch::run(self),
             "watch-stop" => return watch::stop(self),
+            "hot-quiesce" => {
+                // Called by the staged executable before KSU renames the old tree.
+                // Match only the fixed live module's executable paths and keep config intact.
+                let old = App {
+                    module: PathBuf::from("/data/adb/modules/smbdwebui"),
+                    data: self.data.clone(),
+                    rt: self.rt.clone(),
+                };
+                watch::stop(&old)?;
+                let _lock = old.lock()?;
+                return old.halt();
+            }
+            "hot-activate" => {
+                self.selfcheck()?;
+                {
+                    let _lock = self.lock()?;
+                    self.prepare_logs()?;
+                }
+                // Preserve ENABLED exactly, including a deliberately stopped service.
+                // Perform the first reconciliation synchronously for installer feedback.
+                return watch::reconcile(self, false);
+            }
             "selfcheck" => {
                 self.selfcheck()?;
                 println!("OK pidfd/rtnetlink/inotify");
@@ -623,7 +649,19 @@ impl App {
                         }
                     }
                     "set_password_hex" => {
-                        let hex = args.first().ok_or("missing password")?;
+                        let input;
+                        let hex = if args.first().map(String::as_str) == Some("--stdin") {
+                            use std::io::Read;
+                            let mut bytes = Vec::new();
+                            std::io::stdin().take(2049).read_to_end(&mut bytes)?;
+                            if bytes.len() > 2048 {
+                                return Err("password hex too long".into());
+                            }
+                            input = String::from_utf8(bytes)?;
+                            input.as_str()
+                        } else {
+                            args.first().ok_or("missing password")?.as_str()
+                        };
                         let hash = password::nt_hash(hex)?;
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)?

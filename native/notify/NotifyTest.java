@@ -30,6 +30,17 @@ public final class NotifyTest {
    });
    throw new AssertionError("unexpected defects must remain visible");
   } catch (NullPointerException expected) {}
+  final NullPointerException original = new NullPointerException("original send failure");
+  final int[] checks = {0};
+  try {
+   SmbNotifyUtil.deliver(new SmbNotifyUtil.Backend() {
+    public boolean available() throws Exception { if (checks[0]++ == 0) return true; throw new Exception("probe failure"); }
+    public void send() { throw original; }
+   });
+   throw new AssertionError("must preserve send failure");
+  } catch (NullPointerException expected) {
+   if (expected != original || expected.getSuppressed().length != 1) throw new AssertionError("lost original/probe failure");
+  }
   System.out.println("PASS unavailable, shutdown race, binder death, unexpected-error preservation");
  }
 }

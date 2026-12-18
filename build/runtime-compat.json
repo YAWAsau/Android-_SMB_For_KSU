@@ -1,0 +1,8 @@
+{
+  "kind": "stateless-getrandom-arc4random-v1",
+  "source_libc_sha256": "11a4947e3907dd36a83a3e8bec085b8f635d850749a8e11350433ca64c6f33f1",
+  "private_libc_sha256": "49f9739c6b171addd0b53e554c0a46c464c89d0f07234199a1352214df446e61",
+  "compat_source_sha256": "e80c34fe6af319e7e644cae00926ba045ef5d6e27ba234c898db01204b4715c0",
+  "runtime_compatibility_changed": true,
+  "installed_ndk_unchanged": true
+}

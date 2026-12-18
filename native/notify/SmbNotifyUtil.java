@@ -51,9 +51,15 @@ public final class SmbNotifyUtil {
         } catch (Exception e) {
             Throwable cause = e;
             while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();
-            if (cause instanceof DeadObjectException ||
-                (cause instanceof NullPointerException && !backend.available())) {
+            if (cause instanceof DeadObjectException) {
                 return "SMB_NOTIFY_SKIPPED reason=service_disappeared";
+            }
+            if (cause instanceof NullPointerException) {
+                try {
+                    if (!backend.available()) return "SMB_NOTIFY_SKIPPED reason=service_disappeared";
+                } catch (Exception checkError) {
+                    if (checkError != e) e.addSuppressed(checkError);
+                }
             }
             throw e;
         }

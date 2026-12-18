@@ -15,7 +15,7 @@ pub fn stop(a: &App) -> Result<()> {
         .trim()
         .parse::<i32>()
         .unwrap_or(0);
-    let ps = os::processes(&[std::env::current_exe()?])?;
+    let ps = os::processes(&[a.bin("smbctl")])?;
     let ps: Vec<_> = ps
         .into_iter()
         .filter(|p| {
@@ -27,7 +27,7 @@ pub fn stop(a: &App) -> Result<()> {
         .collect();
     os::terminate(&ps)
 }
-fn reconcile(a: &App) -> Result<()> {
+pub(crate) fn reconcile(a: &App, invalidated: bool) -> Result<()> {
     let _lock = a.lock()?;
     let mut c = a.load()?;
     let n = os::network()?;
@@ -60,7 +60,8 @@ fn reconcile(a: &App) -> Result<()> {
     }
     let key = os::key(&n);
     let old = fs::read_to_string(a.rt.join("interface_key")).unwrap_or_default();
-    if old != key
+    if invalidated
+        || old != key
         || fs::read_to_string(a.rt.join("applied_config.json")).unwrap_or_default()
             != serde_json::to_string(&c)?
         || !a.ready(&c)?
@@ -92,6 +93,9 @@ pub fn run(a: &App) -> Result<()> {
     let ce = storage::Events::new(&a.load()?["SHARE_PATH"])?;
     let net = os::netlink()?;
     let changes = os::inotify(&[&a.data])?;
+    let mut topology = crate::topology::Events::new()?;
+    let topology_state = a.rt.join("applied_topology");
+    let mut applied_topology = fs::read_to_string(&topology_state).ok();
     // Signal handlers only set an atomic flag; poll is interrupted without SA_RESTART.
     unsafe {
         let mut act: libc::sigaction = std::mem::zeroed();
@@ -105,7 +109,7 @@ pub fn run(a: &App) -> Result<()> {
         std::process::id().to_string().as_bytes(),
         0o600,
     )?;
-    a.log("WATCH start: rtnetlink + inotify + pidfd + CE property events; no periodic timer");
+    a.log("WATCH start: rtnetlink + inotify + pidfd + CE + mountinfo events; no periodic timer");
     let mut signature = String::new();
     let mut failures = 0u32;
     let mut retry: Option<Instant> = None;
@@ -113,6 +117,7 @@ pub fn run(a: &App) -> Result<()> {
     let mut force = true;
     let mut crashes = std::collections::VecDeque::new();
     while !STOP.load(Ordering::Relaxed) {
+        topology.acknowledge()?;
         if let Ok(c) = a.load() {
             if !ce.matches(&c["SHARE_PATH"]) {
                 // A blocking Bionic property wait is not a cancellable fd.
@@ -126,12 +131,18 @@ pub fn run(a: &App) -> Result<()> {
                     .into());
             }
         }
+        let mut tree = String::new();
+        let mut network = Vec::new();
         let snapshot = (|| -> Result<String> {
+            let config = a.load()?;
+            tree = topology.snapshot(&a.effective(&config))?;
+            network = os::network()?;
             Ok(format!(
-                "{}\n{}\n{}",
-                serde_json::to_string(&a.load()?)?,
-                os::key(&os::network()?),
-                storage::ready(&a.load()?["SHARE_PATH"])
+                "{}\n{}\n{}\n{}",
+                serde_json::to_string(&config)?,
+                os::generation(&network),
+                storage::ready(&config["SHARE_PATH"]),
+                tree
             ))
         })();
         match snapshot {
@@ -142,10 +153,21 @@ pub fn run(a: &App) -> Result<()> {
                     retry = None;
                 }
                 if changed || force || retry.is_some_and(|t| t <= Instant::now()) {
-                    match reconcile(a) {
+                    // A missing baseline after upgrade is not proof that existing
+                    // sessions refer to the currently mounted tree.
+                    let invalidated = applied_topology.as_ref().is_none_or(|old| old != &tree);
+                    match reconcile(a, invalidated) {
                         Ok(()) => {
                             failures = 0;
-                            retry = None
+                            retry = None;
+                            if applied_topology.as_ref() != Some(&tree) {
+                                if let Err(e) =
+                                    config::atomic(&topology_state, tree.as_bytes(), 0o600)
+                                {
+                                    a.log(&format!("WATCH topology baseline save failed: {e}"));
+                                }
+                                applied_topology = Some(tree);
+                            }
                         }
                         Err(e) => {
                             a.log(&format!("WATCH reconcile error: {e}"));
@@ -213,6 +235,17 @@ pub fn run(a: &App) -> Result<()> {
                 revents: 0,
             });
         }
+        let master_index = if p.len() == 5 { Some(4) } else { None };
+        p.push(libc::pollfd {
+            fd: topology.mounts.as_raw_fd(),
+            events: libc::POLLPRI,
+            revents: 0,
+        });
+        p.push(libc::pollfd {
+            fd: topology.directory.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
         let timeout = retry
             .map(|t| {
                 t.saturating_duration_since(Instant::now())
@@ -232,7 +265,7 @@ pub fn run(a: &App) -> Result<()> {
         if p[3].revents != 0 {
             force = true;
         }
-        if p.get(4).is_some_and(|p| p.revents != 0) {
+        if master_index.is_some_and(|i| p[i].revents != 0) {
             children.clear();
             let now = Instant::now();
             while crashes
@@ -253,7 +286,7 @@ pub fn run(a: &App) -> Result<()> {
         if p[0].revents != 0 || p[1].revents != 0 {
             // One bounded coalescing window per burst. It cannot be extended by event storms.
             let until = Instant::now() + Duration::from_millis(120);
-            os::drain(&net);
+            let mut burst_lost = os::drain_network(&net, &network)?;
             os::drain(&changes);
             while Instant::now() < until && !STOP.load(Ordering::Relaxed) {
                 let mut q = [
@@ -275,9 +308,10 @@ pub fn run(a: &App) -> Result<()> {
                         .as_millis()
                         .max(1) as i32,
                 )?;
-                os::drain(&net);
+                burst_lost |= os::drain_network(&net, &network)?;
                 os::drain(&changes);
             }
+            force |= burst_lost;
         }
     }
     let _ = fs::remove_file(a.rt.join("watch.pid"));

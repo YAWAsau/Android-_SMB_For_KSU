@@ -10,15 +10,21 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2018"
+edition = "2024"
+rust-version = "1.85"
 name = "md4"
-version = "0.10.2"
+version = "0.11.0"
 authors = ["RustCrypto Developers"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
 description = "MD4 hash function"
 documentation = "https://docs.rs/md4"
 readme = "README.md"
 keywords = [
-    "crypto",
     "md4",
     "hash",
     "digest",
@@ -30,17 +36,36 @@ categories = [
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/RustCrypto/hashes"
 
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+alloc = ["digest/alloc"]
+default = [
+    "alloc",
+    "oid",
+]
+oid = ["digest/oid"]
+zeroize = ["digest/zeroize"]
+
+[lib]
+name = "md4"
+path = "src/lib.rs"
+
+[[test]]
+name = "mod"
+path = "tests/mod.rs"
+
+[[bench]]
+name = "mod"
+path = "benches/mod.rs"
+
 [dependencies.digest]
-version = "0.10.3"
+version = "0.11"
 
 [dev-dependencies.digest]
-version = "0.10.4"
+version = "0.11"
 features = ["dev"]
 
 [dev-dependencies.hex-literal]
-version = "0.2.2"
-
-[features]
-default = ["std"]
-oid = ["digest/oid"]
-std = ["digest/std"]
+version = "1"

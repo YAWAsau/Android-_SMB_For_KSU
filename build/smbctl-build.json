@@ -1,0 +1,25 @@
+{
+  "ndk_revision": "30.0.16248370",
+  "page_alignment": 16384,
+  "binary_sha256": "de6fd441e3de5a6d7b4d1d6fb2689ac0cd71e33361896d02314e92be4d6c82f2",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "flags": [
+    "--remap-path-prefix=C:\\SpeedBackup_LATEST_20261126\\03_Packages\\smb-rc21\\work\\native=/smb/native",
+    "-C",
+    "target-feature=-crt-static",
+    "-C",
+    "relocation-model=pic",
+    "-C",
+    "link-arg=--target=aarch64-linux-android28",
+    "-C",
+    "link-arg=-pie",
+    "-C",
+    "link-arg=-Wl,-z,max-page-size=16384",
+    "-C",
+    "link-arg=-Wl,-z,common-page-size=16384"
+  ],
+  "runtime": "Android system libc.so / libdl.so via /system/bin/linker64",
+  "pie": true,
+  "static": false,
+  "android_api": 28
+}

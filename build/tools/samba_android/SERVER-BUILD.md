@@ -1,8 +1,9 @@
 # Android Samba unified build kit (Windows local build)
 
 This is the single build kit for both smbclient and the Samba server/RPC tools.
-It contains one shared source/patch/build system, all six prebuilt ELF files,
-upstream source archives, and historical test reports. Replace binaries in your own module manually.
+This combined source kit contains one shared source/patch/build system and
+upstream source archives. Prebuilt ELF files and historical test reports are
+not included. Replace newly built binaries in your own module manually.
 The old client packaging entry point forwards to this unified packager.
 
 ```powershell
@@ -10,21 +11,18 @@ The old client packaging entry point forwards to this unified packager.
 ./build.ps1 -BuildScope client  # only smbclient, using the same build settings
 ```
 
-Every invocation queries the official Samba download page for the latest stable
-release; an unchanged release reuses verified cached sources and build outputs.
-If that query fails, the script warns and selects the newest cached source; it
-does not claim that cached version is current. It does not update in the background.
-The version in this ZIP's filename identifies the included prebuilt binaries,
-not a version pin for subsequent builds. NDK r30, API 28, GMP/Nettle/GnuTLS and
-Parse::Yapp remain pinned by build.ps1. Future upstream changes may require
-updating the Android patches; release discovery is not a guarantee of build success.
+The reviewed composition pins Samba 4.25.1, Nettle 4.0, GMP 6.3.0,
+GnuTLS 3.8.14 and Parse::Yapp 1.21. Complete upstream archives and signatures
+remain bundled, including the previous versions. Source drift is rejected by
+apply-patches.py before editing. Upgrading requires reviewing the hash manifest.
+The November 8 integration is source-only; no new runtime verification is claimed.
 
 Run `./build.ps1` in Windows PowerShell 5.1 or PowerShell 7. Keep the extracted
 directory structure intact. An authorized ARM64 Android device must be connected
 through ADB for configure probes. Compilation and linking happen on the PC only;
 no Termux is used. With several devices, pass `-DeviceSerial SERIAL`.
 
-The script discovers the latest official stable Samba version, verifies its
+The script selects pinned Samba 4.25.1, verifies its
 signature, builds static ARM64 executables with `-Os` / ThinLTO and publishes `dist/android-arm64-size/`:
 
 - `smbd`: SMB server, the executable required by the module.
@@ -36,7 +34,7 @@ The build only produces ELF binaries and build metadata. This kit contains no fl
 The server RPC helper directory is compiled as `/data/adb/modules/smbdwebui/bin` and its default log directory is `/data/adb/smbdwebui/runtime/log`. Your module must provide these paths or appropriate supported overrides. Replacing binaries alone does not update module shell scripts.
 
 The first run prepares MSYS2/NDK and source dependencies. Build cache lives at
-`%USERPROFILE%/SambaAndroidBuild`; the `work-r30-api28-ident-v1`, `deps/src-r30-api28`
+`%USERPROFILE%/SambaElf4251PublisherBuild`; the `work-r30-api28-ident-v1`, `deps/src-r30-api28`
 and `android-prefix-r30-api28` subdirectories isolate all target objects and
 static dependencies from earlier toolchains. No S: drive mapping is needed. Chinese paths
 are supported. `-Clean` rebuilds the selected source tree. An upstream release
@@ -46,6 +44,14 @@ omitting the Android fixes.
 Source modifications are reproducible in `patch-samba.py`: Android credential
 syscalls, tagged-pointer bounds arithmetic, nullable Android passwd fields,
 static loader fallbacks, RPC dependency normalization and local host generators.
+The recipe runs before Waf on every invocation, including cached builds.
+The Android runtime-path additions use `/data/local/tmp` by default for Samba's
+temporary directory (also used by IPC$), file credential caches and diagnostic
+packet dumps. Heimdal keeps `secure_getenv` and uses TEMP, then TMPDIR, then the
+Android default. Explicit overrides and non-Android behavior are preserved.
+These additions require exact, unique source anchors or an already-applied
+block; otherwise the recipe exits with an error before compilation. See
+`../../ANDROID-PATCHES.md` for the porting decisions.
 Unused linker sections are removed with safe identical-code folding. ELF output
 is rejected if it contains PT_INTERP or DT_NEEDED. Dependencies and their pinned
 signature fingerprints are in `build.ps1`.
@@ -60,29 +66,33 @@ with ThinLTO. No protocol or authentication feature is explicitly disabled by
 this profile. Both scopes only produce binaries; neither packages or flashes a module.
 Use `-BuildProfile standard` for the previous `-O2` configuration and
 `dist/android-arm64` output. The original module's non-Samba helper binaries
-are implemented by Rust `smbctl`; they are not Samba build targets.
+(`netwatch`, `propwait`, `ntlmhash`) are preserved; they are not Samba build targets.
 
-This build script targets ARM64 Android using API 28 and NDK r30 (30.0.16248370). NDK r30 outputs have not yet been built or runtime-tested. Historical r29 runtime verification was on the
-Xiaomi 13 spare phone running Android 17; other Android versions/root systems
-have not been runtime-tested. LAN guards and service lifecycle are managed by your separately maintained module.
-`build-metadata.json` records the compiler target and pinned NDK revision.
+This build script targets ARM64 Android using API 28 and NDK r30 (30.0.16248370).
+The 2026-09-26 integrated kit built all six outputs locally with Windows PowerShell 5.1.
+Static ELF checks, the original ADB configure probes and smbclient --version on
+the ARM64 spare phone passed. A complete SMB server functional run was not
+performed for these r30 outputs. See the outer verification directory for exact
+hashes and scope. LAN guards and service lifecycle are managed by your separately maintained module.
+The 2026-10-05 runtime-path additions have not yet been rebuilt or device-tested;
+the verification directory records the earlier baseline only.
+`build-metadata.json` records the compiler target, pinned NDK revision,
+`android_patchset` and the SHA256 of `patch-samba.py` used for the build.
 The TDB library falls back to file locks because Bionic lacks robust mutexes;
 its fallback diagnostic can appear in the log.
 
-Build success is not functional acceptance of future releases. Reports describe
-the exact hashes tested. Tests cover SMB2.02/SMB3.11 guest I/O, authenticated
-NTLMv2 I/O, RPC share listing, LSARPC policy queries, winreg registry reads,
-incorrect password rejection, Unicode names,
-4 MiB binary hashes, empty files, rename/delete, and stop/start/reconnect.
-The test scripts require the local Impacket dependency directory and deliberately
-operate only on the selected spare phone and unique test files.
+Build success does not establish functional acceptance of future releases.
+The preserved optional client test script requires a local Impacket dependency
+directory. It must be run separately on a selected spare phone with unique test
+files; it was not part of the integrated build verification. Historical server
+test reports and their external fixtures are not bundled here.
 
 Samba source: https://download.samba.org/pub/samba/stable/
 Samba is GPLv3-or-later; the complete upstream source archive plus these patch
 scripts are needed to reproduce these modified binaries. Dependency licenses
 must also accompany redistribution.
 
-The installed NDK is reused from `%USERPROFILE%/SambaAndroidBuild/toolchain/android-ndk-r30`. Its exact revision is checked. If absent, the official Windows archive is downloaded and its pinned SHA1 is verified.
+The installed NDK is reused from `%USERPROFILE%/SambaElf4251PublisherBuild/toolchain/android-ndk-r30`. Its exact revision is checked. If absent, the official Windows archive is downloaded and its pinned SHA1 is verified.
 
 ## Static ELF identification with r30
 

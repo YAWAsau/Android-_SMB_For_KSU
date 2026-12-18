@@ -1,6 +1,39 @@
+import subprocess
+import hashlib
 from pathlib import Path
 import sys
 
+def apply_exact_patch(relative_path, old, new, label):
+    """Apply once, or stop if an upstream edit needs a reviewed port."""
+    path = Path(sys.argv[1]) / relative_path
+    if not path.is_file():
+        raise SystemExit(
+            f"Android patch '{label}' cannot find {relative_path}. "
+            "Update the patch for this upstream source layout before building."
+        )
+    content = path.read_text(encoding="utf-8")
+    if content.count(new) == 1 and old not in content.replace(new, "", 1):
+        print(f"Android patch already applied: {label}")
+        return
+    if new in content or content.count(old) != 1:
+        raise SystemExit(
+            f"Android patch '{label}' does not match {relative_path}. "
+            "The upstream source or cached tree changed; update the patch "
+            "before building. No patch was skipped."
+        )
+    path.write_text(content.replace(old, new, 1), encoding="utf-8")
+    print(f"Applied Android patch: {label}")
+
+
+def replace_required(text, old, new, label):
+    if old in text:
+        return text.replace(old, new)
+    if new in text:
+        return text
+    raise SystemExit(f'Expected {label} patch anchor was not found')
+
+if len(sys.argv) != 2:
+    raise SystemExit('Usage: patch-samba.py <samba-source-root>')
 source = Path(sys.argv[1]) / "source3" / "wscript"
 # Bionic's generated Linux UAPI header omits the inline speed helper.
 interfaces = Path(sys.argv[1]) / "lib" / "socket" / "interfaces.c"
@@ -15,7 +48,7 @@ text = source.read_text(encoding="utf-8")
 dumpcore = Path(sys.argv[1]) / "source3" / "lib" / "dumpcore.c"
 dumpcore_text = dumpcore.read_text(encoding="utf-8")
 # umask uses only the low nine permission bits; Bionic rejects other bits.
-dumpcore.write_text(dumpcore_text.replace("umask(~(0700));", "umask(0077);"), encoding="utf-8")
+dumpcore.write_text(replace_required(dumpcore_text, "umask(~(0700));", "umask(0077);", 'dumpcore umask'), encoding="utf-8")
 old = "    seteuid = False\n\n#\n# Ensure we select the correct set of system calls on Linux.\n#"
 new = "    # Android arm64 is Linux and uses Linux per-thread credential syscalls.\n    # The generic runtime probe cannot accurately select this path under Bionic.\n    seteuid = True\n    conf.DEFINE('HAVE_LINUX_THREAD_CREDENTIALS', 1)\n\n#\n# Ensure we select the correct set of system calls on Linux.\n#"
 
@@ -55,6 +88,7 @@ def guard_host_header(path, macro, include_line):
     p.write_text(content.replace(old, new, 1), encoding="utf-8")
 
 guard_host_header("lib/replace/system/filesys.h", "HAVE_LINUX_OPENAT2_H", "#include <linux/openat2.h>")
+guard_host_header("lib/replace/system/network.h", "HAVE_PACKETSOCKET", "#include <linux/if_packet.h>")
 for roken_header in ("third_party/heimdal/lib/roken/roken.h.in", "third_party/heimdal_build/roken.h"):
     guard_host_header(roken_header, "HAVE_NETINET_IN6_H", "#include <netinet/in6.h>")
 for auxv_source in ("third_party/heimdal/lib/roken/issuid.c", "third_party/heimdal/lib/roken/getauxval.c"):
@@ -64,14 +98,18 @@ guard_host_header("lib/replace/replace.c", "HAVE_SYS_SYSCALL_H", "#include <sys/
 guard_host_header("lib/replace/replace.c", "HAVE_SYS_PRCTL_H", "#include <sys/prctl.h>")
 getauxval_source = Path(sys.argv[1]) / "third_party" / "heimdal" / "lib" / "roken" / "getauxval.c"
 getauxval_text = getauxval_source.read_text(encoding="utf-8")
+getauxval_before = getauxval_text
 getauxval_text = getauxval_text.replace("#ifdef HAVE_GETAUXVAL\n", "#if defined(HAVE_GETAUXVAL) && !defined(_SAMBA_HOSTCC_)\n")
-getauxval_source.write_text(getauxval_text, encoding="utf-8")
+if getauxval_text != getauxval_before:
+    getauxval_source.write_text(getauxval_text, encoding="utf-8")
 replace_source = Path(sys.argv[1]) / "lib" / "replace" / "replace.c"
 replace_source_text = replace_source.read_text(encoding="utf-8")
+replace_before = replace_source_text
 for macro in ("HAVE_SYSCALL_COPY_FILE_RANGE", "HAVE_LINUX_IOCTL"):
     replace_source_text = replace_source_text.replace(f"#ifdef {macro}\n", f"#if defined({macro}) && !defined(_SAMBA_HOSTCC_)\n")
     replace_source_text = replace_source_text.replace(f"# ifdef {macro}\n", f"# if defined({macro}) && !defined(_SAMBA_HOSTCC_)\n")
-replace_source.write_text(replace_source_text, encoding="utf-8")
+if replace_source_text != replace_before:
+    replace_source.write_text(replace_source_text, encoding="utf-8")
 
 # MSYS Python can emit Windows absolute dependency paths containing '..'. Waf's
 # gccdeps path walker cannot resolve those components, despite the file existing.
@@ -136,7 +174,15 @@ subsystem_anchor = "        samba_builtin_subsystem = None,\n        )\n\n    if
 subsystem_patched = "        samba_builtin_subsystem = None,\n        )\n\n    if use_hostcc and bld.env.HOSTCC:\n        t.env = t.env.derive()\n        t.env.CC = Utils.to_list(bld.env.HOSTCC)\n        t.env.LINK_CC = Utils.to_list(bld.env.HOSTCC)\n\n    if cflags_end is not None:"
 binary_anchor = "        samba_ldflags  = pie_ldflags\n        )\n\n    if manpages is not None"
 binary_patched = "        samba_ldflags  = pie_ldflags\n        )\n\n    if use_hostcc and bld.env.HOSTCC:\n        t.env = t.env.derive()\n        t.env.CC = Utils.to_list(bld.env.HOSTCC)\n        t.env.LINK_CC = Utils.to_list(bld.env.HOSTCC)\n\n    if manpages is not None"
+# HOSTCC is a shell-quoted command string; Utils.to_list preserves its quotes.
+hostcc_old = "        t.env.CC = Utils.to_list(bld.env.HOSTCC)\n        t.env.LINK_CC = Utils.to_list(bld.env.HOSTCC)"
+hostcc_new = "        import shlex\n        t.env.CC = shlex.split(bld.env.HOSTCC)\n        t.env.LINK_CC = list(t.env.CC)"
+subsystem_patched = subsystem_patched.replace(hostcc_old, hostcc_new)
+binary_patched = binary_patched.replace(hostcc_old, hostcc_new)
+waf_text = waf_text.replace(hostcc_old, hostcc_new)
 if subsystem_patched in waf_text and binary_patched in waf_text:
+    if waf_text != wafsamba.read_text(encoding="utf-8"):
+        wafsamba.write_text(waf_text, encoding="utf-8")
     print("Waf host compiler selection already applied")
 elif subsystem_anchor in waf_text and binary_anchor in waf_text:
     waf_text = waf_text.replace(subsystem_anchor, subsystem_patched, 1)
@@ -152,8 +198,8 @@ passwd_source = Path(sys.argv[1]) / 'lib/util/util_pw.c'
 passwd_text = passwd_source.read_text(encoding='utf-8')
 for field, fallback in [('pw_passwd', '*'), ('pw_gecos', '')]:
     expression = f'(from->{field} != NULL ? from->{field} : "{fallback}")'
-    passwd_text = passwd_text.replace(f'strlen(from->{field})', f'strlen({expression})')
-    passwd_text = passwd_text.replace(f'talloc_strdup(ret, from->{field})', f'talloc_strdup(ret, {expression})')
+    passwd_text = replace_required(passwd_text, f'strlen(from->{field})', f'strlen({expression})', f'{field} length')
+    passwd_text = replace_required(passwd_text, f'talloc_strdup(ret, from->{field})', f'talloc_strdup(ret, {expression})', f'{field} copy')
 passwd_source.write_text(passwd_text, encoding='utf-8')
 
 # A static RPC worker pulls both smbd_base and RPC_NCACN_NP into one ELF.
@@ -168,7 +214,19 @@ if duplicate in server_text:
         raise SystemExit('Missing smbd_base dependency anchor')
     server_text = server_text.replace(anchor, anchor + '\n                        RPC_NCACN_NP_TRANSPORT', 1)
     server_build.write_text(server_text, encoding='utf-8')
-server_text = server_text.replace('                        RPC_NCACN_NP\n', '                        RPC_NCACN_NP_TRANSPORT\n')
+# Legacy partially patched trees may still have the old dependency, but only
+# the smbd_base library should switch to the transport-only subsystem.
+smbd_start = server_text.find("bld.SAMBA3_LIBRARY('smbd_base',")
+if smbd_start < 0:
+    raise SystemExit('Missing smbd_base library anchor in source3/wscript_build')
+# Waf normally closes the call on an indented argument line; use the next
+# top-level bld target as the section boundary instead.
+smbd_end = server_text.find("\nbld.", smbd_start + 1)
+if smbd_end < 0:
+    smbd_end = len(server_text)
+block = server_text[smbd_start:smbd_end]
+block = block.replace('                        RPC_NCACN_NP\n', '                        RPC_NCACN_NP_TRANSPORT\n')
+server_text = server_text[:smbd_start] + block + server_text[smbd_end:]
 server_build.write_text(server_text, encoding='utf-8')
 rpc_build = Path(sys.argv[1]) / 'source3/rpc_server/wscript_build'
 rpc_text = rpc_build.read_text(encoding='utf-8')
@@ -207,11 +265,14 @@ static_condition = "    if binname in ('client/smbclient', 'smbd/smbd', 'samba-d
 waf_text = waf_text.replace(old_static_condition, static_condition)
 waf_text = waf_text.replace("pie_ldflags.extend(['-static', '-no-pie'])", "pie_ldflags.extend(['-static', '-no-pie', '-Wl,--gc-sections', '-Wl,--icf=safe'])")
 static_patch = static_condition + "\n        pie_ldflags = [flag for flag in pie_ldflags if flag != '-pie']\n        pie_ldflags.extend(['-static', '-no-pie', '-Wl,--gc-sections', '-Wl,--icf=safe'])\n\n" + static_anchor
-wafsamba.write_text(waf_text, encoding="utf-8")
 if static_patch not in waf_text:
+    if static_condition in waf_text:
+        raise SystemExit('Incomplete existing Samba static linker patch; refusing duplicate block')
     if static_anchor not in waf_text:
         raise SystemExit('Expected Samba binary linker flags block was not found')
-    wafsamba.write_text(waf_text.replace(static_anchor, static_patch, 1), encoding="utf-8")
+    waf_text = waf_text.replace(static_anchor, static_patch, 1)
+if waf_text != wafsamba.read_text(encoding="utf-8"):
+    wafsamba.write_text(waf_text, encoding="utf-8")
 
 # Bionic's static libdl does not implement dlopen. Use Samba's own portable
 # fallback and its built-in module registration for the static Android build.
@@ -269,3 +330,116 @@ if new not in text:
     if text.count(old) != 1:
         raise SystemExit("Expected smbd startup banner was not found")
     server.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+# RPC host and all workers have their own routine banner. Keep real diagnostics
+# and --version intact, just as for smbd above.
+for relative in ("source3/rpc_server/rpc_host.c",
+                 "source3/rpc_server/rpc_worker_internal.c"):
+    rpc = Path(sys.argv[1]) / relative
+    text = rpc.read_text(encoding="utf-8")
+    old = ('\tDBG_STARTUP_NOTICE("%s version %s started.\\n%s\\n",\n'
+           '\t\t\t   progname,\n'
+           '\t\t\t   samba_version_string(),\n'
+           '\t\t\t   samba_copyright_string());')
+    new = '\t/* Android module: omit routine RPC startup banner; retain diagnostics. */'
+    if new not in text:
+        if text.count(old) != 1:
+            raise SystemExit("Expected RPC startup banner was not found: " + relative)
+        rpc.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+apply_exact_patch("source3/param/loadparm.c",
+    '\tlpcfg_string_set(ServicePtrs[i], &ServicePtrs[i]->path, tmpdir());',
+    '''#ifdef __ANDROID__
+	/* The anonymous IPC token cannot traverse the private runtime.
+	 * smbctl prepares a dedicated empty directory before opting in. */
+	if (strcmp(ipc_name, "IPC$") == 0 &&
+	    getenv("SMBDWEBUI_IPC_READY") != NULL) {
+		lpcfg_string_set(ServicePtrs[i], &ServicePtrs[i]->path,
+				 "/dev/smbdwebui-ipc");
+	} else
+#endif
+	{
+		lpcfg_string_set(ServicePtrs[i], &ServicePtrs[i]->path,
+				 tmpdir());
+	}''',
+    "Dedicated Android IPC$ directory")
+
+# Android has no /tmp. Preserve explicit caller paths and the non-Android
+# behavior. Only the module IPC$ tree uses a separate search-only directory.
+tmpdir_old = '''_PUBLIC_ const char *tmpdir(void)
+{
+	char *p;
+	if ((p = getenv("TMPDIR")))
+		return p;
+	return "/tmp";
+}'''
+tmpdir_new = tmpdir_old.replace(
+    '\treturn "/tmp";',
+    '#ifdef __ANDROID__\n\treturn "/data/local/tmp";\n'
+    '#else\n\treturn "/tmp";\n#endif',
+)
+apply_exact_patch("lib/util/util.c", tmpdir_old, tmpdir_new,
+                  "runtime temporary directory and IPC$ default")
+
+ccache_old = ('\t\t\tccache_name = talloc_asprintf(ccc, "FILE:/tmp/krb5_cc_samba_%u_%p",\n'
+              '\t\t\t\t\t\t      (unsigned int)getpid(), ccc);')
+ccache_new = ('#ifdef __ANDROID__\n'
+              '\t\t\tccache_name = talloc_asprintf(ccc, "FILE:%s/krb5_cc_samba_%u_%p",\n'
+              '\t\t\t\t\t\t      tmpdir(), (unsigned int)getpid(), ccc);\n'
+              '#else\n' + ccache_old + '\n#endif')
+apply_exact_patch("auth/credentials/credentials_krb5.c", ccache_old, ccache_new,
+                  "Samba file credential cache directory")
+
+# Modern Heimdal expands %{TEMP} in lib/base, not the old lib/krb5 wrapper.
+# Keep secure_getenv for privileged-process handling and TEMP precedence.
+heimdal_temp_old = '    p = secure_getenv("TEMP");\n\n    if (p)'
+heimdal_temp_new = '''    p = secure_getenv("TEMP");
+#ifdef __ANDROID__
+    if (p == NULL || p[0] == '\\0')
+        p = secure_getenv("TMPDIR");
+    if (p == NULL || p[0] == '\\0')
+        p = "/data/local/tmp";
+#endif
+
+    if (p)'''
+apply_exact_patch("third_party/heimdal/lib/base/expand_path.c",
+                  heimdal_temp_old, heimdal_temp_new,
+                  "Heimdal secure temporary directory expansion")
+
+dump_old = ('\t\tfname = talloc_asprintf(talloc_tos(),\n'
+            '\t\t\t\t"/tmp/%s.%d.%s",\n'
+            '\t\t\t\tname,\n'
+            '\t\t\t\ti,\n'
+            '\t\t\t\ttype ? "req" : "resp");')
+dump_new = ('#ifdef __ANDROID__\n' + dump_old.replace(
+    '\t\t\t\t"/tmp/%s.%d.%s",\n',
+    '\t\t\t\t"%s/%s.%d.%s",\n\t\t\t\ttmpdir(),\n',
+) + '\n#else\n' + dump_old + '\n#endif')
+apply_exact_patch("source3/smbd/smb1_process.c", dump_old, dump_new,
+                  "SMB1 diagnostic packet dump directory")
+
+
+# Opt-in publisher framing precedes the retained pipe upload extension.
+import runpy
+_patch_argv = sys.argv
+try:
+    sys.argv = [str(Path(__file__).with_name('patch-publisher.py')), _patch_argv[1]]
+    runpy.run_path(sys.argv[0], run_name='__main__')
+finally:
+    sys.argv = _patch_argv
+
+# Native smbclient pipe-only transfer granularity; legacy callers stay unchanged.
+import runpy
+_patch_argv = sys.argv
+try:
+    sys.argv = [str(Path(__file__).with_name('patch-pipe-upload.py')), _patch_argv[1]]
+    runpy.run_path(sys.argv[0], run_name='__main__')
+finally:
+    sys.argv = _patch_argv
+
+
+# Complete each binary payload callback before acknowledging it.
+direct_client_hash = "6f16ade570858176399d7e8fd94f51a3ed2bc6cc908251f6b8815448e207a31b"
+if hashlib.sha256((Path(sys.argv[1]) / "source3/client/client.c").read_bytes()).hexdigest() != direct_client_hash:
+    apply_exact_patch('source3/client/client.c', '\trc = writefile(*pfd, buf, n);\n\tif (rc == -1) {\n\t\treturn map_nt_error_from_unix(errno);\n\t}\n\treturn NT_STATUS_OK;', '\t/* A pipe write may return a positive short count. cli_pull treats a\n\t * successful callback as consumption of the entire buffer. */\n\twhile (n != 0) {\n\t\trc = writefile(*pfd, buf, n);\n\t\tif (rc < 0 && errno == EINTR) {\n\t\t\tcontinue;\n\t\t}\n\t\tif (rc < 0) {\n\t\t\treturn map_nt_error_from_unix(errno);\n\t\t}\n\t\tif (rc == 0 || (size_t)rc > n) {\n\t\t\treturn NT_STATUS_IO_DEVICE_ERROR;\n\t\t}\n\t\tif ((size_t)rc < n && getenv("SPEEDBACKUP_SMB_DATA_DIAG") != NULL) {\n\t\t\td_fprintf(stderr, "SB_SMB_LOCAL_SHORT_WRITE expected=%zu written=%zd\\n",\n\t\t\t\t  n, rc);\n\t\t}\n\t\tbuf += rc;\n\t\tn -= (size_t)rc;\n\t}\n\treturn NT_STATUS_OK;', "Complete SMB local payload writes")
+    apply_exact_patch('source3/client/client.c', '\tif (newhandle) {\n\t\tclose(handle);\n\t}\n\n\tif (archive_level >= 2 && (attr & FILE_ATTRIBUTE_ARCHIVE)) {', '\tif (newhandle) {\n\t\tclose(handle);\n\t}\n\n\tif (!reget && nread != size) {\n\t\td_fprintf(stderr, "SMB download length mismatch: expected=%jd read=%jd\\n",\n\t\t\t  (intmax_t)size, (intmax_t)nread);\n\t\trc = 1;\n\t}\n\n\tif (rc == 0 && archive_level >= 2 && (attr & FILE_ATTRIBUTE_ARCHIVE)) {', "Reject short successful SMB downloads")
